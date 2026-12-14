@@ -6,7 +6,7 @@ import { securityJson, strictParse, originOk, rateOk, vName, vPhoneAny, vInfo } 
 export async function onRequestPost({ request, env }) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!originOk(request, env)) return securityJson(403, { ok: false, message: "طلب غير مسموح" });
-  if (!(await rateOk(env.KV, ip, "waitlist", 3))) return securityJson(429, { ok: false, message: "طلبات كثيرة — حاول لاحقًا" });
+  if (!(await rateOk(env.KV, ip, "waitlist", 10))) return securityJson(429, { ok: false, message: "طلبات كثيرة — حاول لاحقًا" });
 
   let b;
   try { b = await strictParse(request, 1024); } catch { return securityJson(400, { ok: false, message: "بيانات غير صالحة" }); }

@@ -1,11 +1,11 @@
 /* =====================================================================
-   Booking.jsx — ويدجت الحجز العام /b/:slug
-   خطوات: الخدمات ← اليوم ← الوقت ← البيانات ← تأكيد
+   Booking.jsx v2 — ويدجت الحجز العام /b/:slug
+   خطوات مرئية: الخدمات ← اليوم ← الوقت ← البيانات ← تأكيد + تقويم
    ===================================================================== */
 import React, { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, SAR } from "../lib/api.js";
-import { Brand, Field, WD_SHORT, STATUS_AR } from "../ui.jsx";
+import { Brand, Field, WD_SHORT } from "../ui.jsx";
 
 /** تاريخ اليوم بتوقيت السعودية (للعرض والفلاتر) */
 function ksaNow() {
@@ -13,16 +13,27 @@ function ksaNow() {
   return { date: d.toISOString().slice(0, 10), time: d.toISOString().slice(11, 16) };
 }
 
+function icsHref(salonName, date, time, code) {
+  const dt = date.replace(/-/g, "") + "T" + time.replace(":", "") + "00";
+  const body = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//ELSADEQ//AR", "BEGIN:VEVENT",
+    `SUMMARY:موعد ${salonName}`,
+    `DTSTART;TZID=Asia/Riyadh:${dt}`,
+    `DESCRIPTION:رمز الحجز ${code} — من منصة الصادق`,
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  return "data:text/calendar;charset=utf-8," + encodeURIComponent(body);
+}
+
 export default function Booking() {
   const { slug } = useParams();
   const [salon, setSalon] = useState(null);
   const [loadErr, setLoadErr] = useState(null);
 
-  const [picked, setPicked] = useState([]); // ids
+  const [picked, setPicked] = useState([]);
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
   const [form, setForm] = useState({ name: "", phone: "", payment_method: "", notes: "" });
-  const [step, setStep] = useState(1);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
   const [done, setDone] = useState(null);
@@ -32,6 +43,8 @@ export default function Booking() {
       .then((j) => setSalon(j))
       .catch((e) => setLoadErr(e.message));
   }, [slug]);
+
+  const step = done ? 5 : form.name && /^05\d{8}$/.test(form.phone) && time && date && picked.length ? 4 : time ? 3 : date ? 2 : picked.length ? 1 : 0;
 
   const days = useMemo(() => {
     if (!salon) return [];
@@ -59,8 +72,8 @@ export default function Booking() {
     if (!d || d.closed) return [];
     const { date: today, time: nowTime } = ksaNow();
     const out = [];
-    const toMin = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
-    for (let m = toMin(d.open); m + 30 <= toMin(d.close); m += 30) {
+    const toM = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+    for (let m = toM(d.open); m + 30 <= toM(d.close); m += 30) {
       const t = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
       if (date === today && t <= nowTime) continue;
       out.push(t);
@@ -80,6 +93,7 @@ export default function Booking() {
         body: { slug, name: form.name, phone: form.phone, service_ids: picked, date, time, notes: form.notes, payment_method: form.payment_method },
       });
       setDone(j);
+      window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
       setErr(e.message);
       setBusy(false);
@@ -90,7 +104,8 @@ export default function Booking() {
     return (
       <div className="bk-page">
         <div className="bk-card" style={{ textAlign: "center" }}>
-          <p className="err">{loadErr}</p>
+          <div style={{ fontSize: "2.6rem" }}>{loadErr.includes("التجربة") ? "⏸️" : "🌸"}</div>
+          <h1 style={{ color: "#0A3D33", fontSize: "1.2rem", margin: "10px 0" }}>{loadErr}</h1>
           <a href="/" className="btn btn-ghost" style={{ marginTop: 14 }}>منصة الصادق</a>
         </div>
       </div>
@@ -99,7 +114,9 @@ export default function Booking() {
   if (!salon) {
     return (
       <div className="bk-page">
-        <div className="bk-card" style={{ textAlign: "center", color: "#5D6B64", fontWeight: 700 }}>…جارٍ التحميل</div>
+        <div className="bk-card" style={{ textAlign: "center" }}>
+          <div className="skel" style={{ height: 300 }} />
+        </div>
       </div>
     );
   }
@@ -114,11 +131,16 @@ export default function Booking() {
             <p className="note">سيؤكد الصالون موعدك عبر واتساب قريبًا — احتفظي برمز الحجز:</p>
             <div className="code">{done.code}</div>
             <div className="total-bar" style={{ maxWidth: 360, margin: "16px auto" }}>
-              <span>الإجمالي المتوقع</span>
+              <span>{date} · {time}</span>
               <span>{SAR(done.total)}</span>
             </div>
-            <p className="note" style={{ maxWidth: 420, margin: "0 auto" }}>
-              {salon.salon.name} · {salon.salon.city}
+            <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap", marginTop: 14 }}>
+              <a className="btn btn-gold" href={icsHref(salon.salon.name, date, time, done.code)} download={`esq-${done.code}.ics`}>
+                📅 أضيفي موعدك للتقويم
+              </a>
+            </div>
+            <p className="note" style={{ maxWidth: 420, margin: "16px auto 0" }}>
+              {salon.salon.name} · {salon.salon.city} — بياناتك محفوظة بسجل الصالون، وموعدك سيظهر للصالون فورًا.
             </p>
           </div>
         </div>
@@ -137,8 +159,12 @@ export default function Booking() {
           </div>
         </div>
 
+        <div className="steps">
+          {[1, 2, 3, 4].map((n) => <div key={n} className={`st${step >= n ? " on" : ""}`} />)}
+        </div>
+
         {/* 1: الخدمات */}
-        <section style={{ marginTop: 22 }}>
+        <section style={{ marginTop: 20 }}>
           <h2 style={{ fontSize: "1.02rem", color: "#0A3D33", marginBottom: 12 }}>1 · اختاري الخدمات</h2>
           <div className="svc-pick">
             {salon.services.length === 0 ? <p className="note">لا توجد خدمات متاحة حاليًا.</p> : null}
@@ -220,16 +246,26 @@ export default function Booking() {
               <textarea rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} maxLength={200} placeholder="أي تفاصيل تريدين إخبار الصالون بها" />
             </Field>
             {err ? <p className="err" style={{ marginBottom: 10 }}>{err}</p> : null}
-            <div className="total-bar">
-              <span>
-                {picked.length} خدمة · {totalMin} دقيقة
-              </span>
-              <span>{SAR(total)}</span>
-            </div>
-            <button className="btn btn-gold" style={{ width: "100%", marginTop: 14 }} onClick={confirm} disabled={busy || !form.name || !/^05\d{8}$/.test(form.phone)}>
-              {busy ? "…جارٍ الحجز" : "تأكيد الحجز"}
-            </button>
           </section>
+        ) : null}
+
+        {picked.length > 0 ? (
+          <div className="total-bar">
+            <span>
+              {picked.length} خدمة · {totalMin} دقيقة {date && time ? `· ${date} ${time}` : ""}
+            </span>
+            <span>{SAR(total)}</span>
+          </div>
+        ) : null}
+        {picked.length > 0 && date && time ? (
+          <button
+            className="btn btn-gold"
+            style={{ width: "100%", marginTop: 14 }}
+            onClick={confirm}
+            disabled={busy || !form.name || !/^05\d{8}$/.test(form.phone)}
+          >
+            {busy ? "…جارٍ الحجز" : "تأكيد الحجز"}
+          </button>
         ) : null}
 
         <p className="note" style={{ marginTop: 18, textAlign: "center" }}>

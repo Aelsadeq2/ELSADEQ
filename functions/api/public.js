@@ -13,8 +13,14 @@ export async function onRequestGet({ request, env }) {
   const slug = String(url.searchParams.get("slug") || "");
   if (!/^[a-z0-9-]{3,25}$/.test(slug)) return securityJson(400, { ok: false, message: "رابط غير صالح" });
 
-  const t = await env.DB.prepare("SELECT id, slug, name, city, payment_config FROM tenants WHERE slug = ? AND status IN ('trial','active')").bind(slug).first();
+  const t = await env.DB.prepare(
+    "SELECT id, slug, name, city, payment_config, status, trial_ends_at FROM tenants WHERE slug = ? AND status IN ('trial','active')"
+  ).bind(slug).first();
   if (!t) return securityJson(404, { ok: false, message: "الصالون غير متاح" });
+  /* قفل التجربة المنتهية */
+  if (t.status === "trial" && t.trial_ends_at && t.trial_ends_at < ksaToday()) {
+    return securityJson(423, { ok: false, message: "انتهت فترة التجربة المجانية لهذا الصالون — التواصل مع إدارة المنصة للتفعيل" });
+  }
 
   const services = (await env.DB.prepare("SELECT id, name, price, minutes FROM services WHERE tenant_id = ? AND active = 1 ORDER BY price DESC").bind(t.id).all()).results || [];
   const hours = (await env.DB.prepare("SELECT weekday, open_time, close_time, closed FROM working_hours WHERE tenant_id = ?").bind(t.id).all()).results || [];
@@ -30,7 +36,7 @@ export async function onRequestGet({ request, env }) {
   });
 }
 
-export async function onRequestPost({ request, env }) {
+export async function onRequestPost({ request, env, ctx }) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!originOk(request, env)) return securityJson(403, { ok: false, message: "طلب غير مسموح" });
   if (!(await rateOk(env.KV, ip, "booking", 12))) return securityJson(429, { ok: false, message: "طلبات كثيرة — حاول لاحقًا" });
@@ -47,8 +53,13 @@ export async function onRequestPost({ request, env }) {
     return securityJson(400, { ok: false, message: "أكمل البيانات واختاري خدمة واحدة على الأقل" });
   }
 
-  const t = await env.DB.prepare("SELECT id FROM tenants WHERE slug = ? AND status IN ('trial','active')").bind(slug).first();
+  const t = await env.DB.prepare(
+    "SELECT id, name, status, trial_ends_at, whatsapp_number, whatsapp_apikey, whatsapp_provider FROM tenants WHERE slug = ? AND status IN ('trial','active')"
+  ).bind(slug).first();
   if (!t) return securityJson(404, { ok: false, message: "الصالون غير متاح" });
+  if (t.status === "trial" && t.trial_ends_at && t.trial_ends_at < ksaToday()) {
+    return securityJson(423, { ok: false, message: "انتهت فترة التجربة المجانية لهذا الصالون" });
+  }
 
   /* التاريخ: من اليوم وحتى 60 يومًا */
   const today = ksaToday();
@@ -91,6 +102,22 @@ export async function onRequestPost({ request, env }) {
   await env.DB.batch(services.map((s) =>
     env.DB.prepare("INSERT INTO booking_items (booking_id, service_id, name, price) VALUES (?, ?, ?, ?)").bind(bRes.meta.last_row_id, s.id, s.name, s.price)
   ));
+
+  /* تنبيه واتساب فوري للصالون عبر CallMeBot — مجانًا وبلا تعطيل الحجز لو فشلت الخدمة */
+  if (t.whatsapp_provider === "callmebot" && t.whatsapp_apikey) {
+    const digits = String(t.whatsapp_number || "").replace(/\D/g, "");
+    const intl = digits.startsWith("0") ? "966" + digits.slice(1) : digits;
+    if (intl.length >= 10) {
+      const msg = encodeURIComponent(
+        `🔔 حجز جديد في ${t.name}\nكود: ${code}\n${name} — ${phone}\n${date} الساعة ${time}\n${services.map((s) => s.name).join(" + ")} = ${total} ر.س\nبانتظار تأكيدكم من الداشبورد`
+      );
+      const alert = fetch(
+        `https://api.callmebot.com/whatsapp.php?phone=${intl}&text=${msg}&apikey=${encodeURIComponent(t.whatsapp_apikey)}`,
+        { signal: AbortSignal.timeout(12000) }
+      ).then((r) => r.text()).catch(() => "");
+      if (ctx && ctx.waitUntil) ctx.waitUntil(alert); else alert();
+    }
+  }
 
   return securityJson(200, { ok: true, code, total });
 }

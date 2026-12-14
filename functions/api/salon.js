@@ -72,6 +72,63 @@ async function route(request, env, method) {
       });
     }
 
+    /* ===== تقارير مجمّعة — رسوم الداشبورد ===== */
+    if (method === "GET" && action === "stats") {
+      const today = ksaToday();
+      const monthStart = today.slice(0, 8) + "01";
+      const since56 = new Date(Date.now() + 3 * 3600000 - 56 * 86400000).toISOString().slice(0, 10);
+      const since30 = new Date(Date.now() + 3 * 3600000 - 30 * 86400000).toISOString().slice(0, 10);
+      const doneRows = (await env.DB.prepare(
+        "SELECT date, total FROM bookings WHERE tenant_id = ? AND status = 'done' AND date >= ? LIMIT 2000"
+      ).bind(tid, since56).all()).results || [];
+      /* سلسلة 8 أسابيع — نلزّم التواريخ يدويًا حتى مع أيام فارغة */
+      const weeks = [];
+      const base = new Date(Date.now() + 3 * 3600000);
+      for (let w = 7; w >= 0; w--) {
+        const end = new Date(base.getTime() - w * 7 * 86400000).toISOString().slice(0, 10);
+        const start = new Date(base.getTime() - (w * 7 + 7) * 86400000).toISOString().slice(0, 10);
+        const sum = doneRows.filter((r) => r.date > start && r.date <= end).reduce((a, r) => a + r.total, 0);
+        weeks.push({ label: start.slice(5), sum: Math.round(sum * 100) / 100 });
+      }
+      const top = (await env.DB.prepare(
+        `SELECT bi.name, COUNT(*) AS c, ROUND(SUM(bi.price), 2) AS s
+         FROM booking_items bi JOIN bookings b ON b.id = bi.booking_id
+         WHERE b.tenant_id = ? AND b.status IN ('done','confirmed','pending')
+         GROUP BY bi.name ORDER BY c DESC LIMIT 5`
+      ).bind(tid).all()).results || [];
+      const dist = (await env.DB.prepare(
+        "SELECT status, COUNT(*) AS n FROM bookings WHERE tenant_id = ? AND date >= ? GROUP BY status"
+      ).bind(tid, since30).all()).results || [];
+      const monthRev = (await env.DB.prepare(
+        "SELECT COALESCE(SUM(total), 0) AS s FROM bookings WHERE tenant_id = ? AND status = 'done' AND date >= ?"
+      ).bind(tid, monthStart).first());
+      const newClients = (await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM clients WHERE tenant_id = ? AND created_at >= ?"
+      ).bind(tid, monthStart).first());
+      return securityJson(200, {
+        ok: true,
+        stats: {
+          weeks, top: top.map((r) => ({ name: r.name, count: r.c, sum: r.s })),
+          dist: dist.map((r) => ({ status: r.status, n: r.n })),
+          monthRevenue: monthRev.s, newClients: newClients.n, totalDone: doneRows.length,
+        },
+      });
+    }
+
+    /* ===== بيانات فاتورة ضريبية لحجز ===== */
+    if (method === "GET" && action === "invoice") {
+      if (!canOperate(role)) return deny();
+      const bid = Number(url.searchParams.get("booking_id"));
+      if (!Number.isInteger(bid)) return securityJson(400, { ok: false, message: "معرف غير صالح" });
+      const b = await env.DB.prepare(
+        "SELECT id, code, client_name, client_phone, date, time, total, status, payment_status, payment_method FROM bookings WHERE id = ? AND tenant_id = ?"
+      ).bind(bid, tid).first();
+      if (!b) return securityJson(404, { ok: false, message: "الحجز غير موجود" });
+      const items = (await env.DB.prepare("SELECT name, price FROM booking_items WHERE booking_id = ?").bind(bid).all()).results || [];
+      const t = await env.DB.prepare("SELECT name, vat_number, city, phone, slug FROM tenants WHERE id = ?").bind(tid).first();
+      return securityJson(200, { ok: true, invoice: { booking: b, items, tenant: t, number: `INV-${b.date.replace(/-/g, "").slice(2)}-${String(bid).padStart(5, "0")}` } });
+    }
+
     /* ===== الخدمات ===== */
     if (action === "services") {
       if (method === "GET") {
@@ -247,16 +304,26 @@ async function route(request, env, method) {
     /* ===== إعدادات الصالون ===== */
     if (action === "settings") {
       if (method === "GET") {
-        const row = await env.DB.prepare("SELECT slug, name, city, phone, whatsapp_number, plan, status, trial_ends_at, payment_config FROM tenants WHERE id = ?").bind(tid).first();
+        const row = await env.DB.prepare(
+          "SELECT slug, name, city, phone, whatsapp_number, whatsapp_apikey, whatsapp_provider, vat_number, plan, status, trial_ends_at, payment_config FROM tenants WHERE id = ?"
+        ).bind(tid).first();
         if (!row) return securityJson(404, { ok: false, message: "الصالون غير موجود" });
         let pc = {};
         try { pc = JSON.parse(row.payment_config || "{}"); } catch {}
+        const billing = await env.DB.prepare("SELECT key, value FROM platform_settings WHERE key IN ('vodafone_cash','payment_instructions')").all();
+        const bmap = Object.fromEntries((billing.results || []).map((r) => [r.key, r.value]));
+        const daysLeft = row.trial_ends_at ? Math.max(0, Math.ceil((new Date(`${row.trial_ends_at}T23:59:59Z`) - Date.now()) / 86400000)) : 0;
         return securityJson(200, {
           ok: true,
           settings: {
             slug: row.slug, name: row.name, city: row.city, phone: row.phone,
             whatsapp: row.whatsapp_number || "", plan: row.plan, status: row.status,
-            trialEnds: row.trial_ends_at || "", paymentConfig: pc,
+            trialEnds: row.trial_ends_at || "", trialDaysLeft: daysLeft,
+            trialExpired: row.status === "trial" && !!row.trial_ends_at && row.trial_ends_at < ksaToday(),
+            vatNumber: row.vat_number || "",
+            whatsappApikey: row.whatsapp_apikey || "", whatsappProvider: row.whatsapp_provider || "",
+            paymentConfig: pc,
+            billing: { vodafone: bmap.vodafone_cash || "", instructions: bmap.payment_instructions || "" },
           },
         });
       }
@@ -307,11 +374,46 @@ async function route(request, env, method) {
           }
           sets.push("payment_config = ?"); vals.push(JSON.stringify({ methods: clean }));
         }
+        if (b.vatNumber !== undefined) {
+          const vat = String(b.vatNumber || "").trim();
+          if (vat && !/^\d{15}$/.test(vat)) return securityJson(400, { ok: false, message: "الرقم الضريبي سعودي من 15 رقمًا" });
+          sets.push("vat_number = ?"); vals.push(vat);
+        }
+        if (b.whatsappApikey !== undefined) {
+          const key = String(b.whatsappApikey || "").trim();
+          if (key && !/^[A-Za-z0-9_-]{20,60}$/.test(key)) return securityJson(400, { ok: false, message: "مفتاح CallMeBot غير صالح" });
+          sets.push("whatsapp_apikey = ?"); vals.push(key);
+        }
+        if (b.whatsappProvider !== undefined) {
+          const p = b.whatsappProvider === "callmebot" ? "callmebot" : "";
+          sets.push("whatsapp_provider = ?"); vals.push(p);
+        }
         if (!sets.length) return securityJson(400, { ok: false, message: "لا يوجد تغيير" });
         vals.push(tid);
         await env.DB.prepare(`UPDATE tenants SET ${sets.join(", ")} WHERE id = ?`).bind(...vals).run();
         return securityJson(200, { ok: true });
       }
+    }
+
+    /* ===== اختبار واتساب — إرسال رسالة تجريبية للصالون عبر CallMeBot ===== */
+    if (method === "POST" && action === "whatsapp-test") {
+      if (!canEditCatalog(role)) return deny();
+      const t = await env.DB.prepare("SELECT name, whatsapp_number, whatsapp_apikey, whatsapp_provider FROM tenants WHERE id = ?").bind(tid).first();
+      if (!t || t.whatsapp_provider !== "callmebot" || !t.whatsapp_apikey) {
+        return securityJson(400, { ok: false, message: "فعّلي الربط أولًا: احفظي المفتاح واختاري CallMeBot" });
+      }
+      const digits = String(t.whatsapp_number || "").replace(/\D/g, "");
+      const intl = digits.startsWith("0") ? "966" + digits.slice(1) : digits;
+      if (intl.length < 10) return securityJson(400, { ok: false, message: "رقم واتساب الصالون غير مضبوط في الإعدادات" });
+      const text = encodeURIComponent(`✅ الصادق: الربط تم بنجاح!\nسوصلك هنا تنبيه كل حجز جديد في ${t.name}.`);
+      let resp;
+      try {
+        resp = await fetch(`https://api.callmebot.com/whatsapp.php?phone=${intl}&text=${text}&apikey=${encodeURIComponent(t.whatsapp_apikey)}`, { signal: AbortSignal.timeout(15000) });
+      } catch {
+        return securityJson(502, { ok: false, message: "تعذر الوصول لخدمة CallMeBot — تأكدي من المفتاح لاحقًا" });
+      }
+      if (!resp.ok) return securityJson(502, { ok: false, message: `CallMeBot رفض الطلب (${resp.status}) — راجعي المفتاح` });
+      return securityJson(200, { ok: true, message: "أُرسلت رسالة تجريبية — افحصي واتساب الصالون" });
     }
 
     return securityJson(404, { ok: false, message: "غير موجود" });

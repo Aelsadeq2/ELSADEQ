@@ -6,6 +6,7 @@ import Login from "./pages/Login.jsx";
 import Register from "./pages/Register.jsx";
 import Booking from "./pages/Booking.jsx";
 import Dashboard from "./pages/dashboard/Dashboard.jsx";
+import InvoicePage from "./pages/InvoicePage.jsx";
 import Admin from "./pages/Admin.jsx";
 
 function RequireAuth({ roles, children }) {
@@ -46,6 +47,14 @@ export default function App() {
             element={
               <RequireAuth roles={["salon_owner", "reception", "staff"]}>
                 <Dashboard />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/dashboard/invoice/:id"
+            element={
+              <RequireAuth roles={["salon_owner", "reception"]}>
+                <InvoicePage />
               </RequireAuth>
             }
           />
