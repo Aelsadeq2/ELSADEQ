@@ -1,0 +1,15 @@
+name = "elsadeq"
+pages_build_output_dir = "dist"
+compatibility_date = "2024-09-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "elsadeq-db"
+database_id = "ec0a87dc-a53c-4696-bb2e-00f4f3f8ca8c"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "b93966d8155d40e7b9199bae0b76df7b"
+
+[vars]
+SITE_ORIGIN = "https://elsadeq.pages.dev"
